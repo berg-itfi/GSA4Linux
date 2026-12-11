@@ -298,6 +298,62 @@ public sealed class Policy
         }
         return outp;
     }
+
+    /// <summary>
+    /// Kernel routes needed for IP-literal segments: every Tunnel rule on <paramref name="channels"/>
+    /// that matches by IP range (e.g. a Private Access app "10.0.0.5, TCP 22") never gets a magic IP
+    /// from the DNS stub, so the kernel must be told to send that prefix into the TUN or the app's
+    /// packets simply leave via the default route. Ranges are decomposed into CIDRs, prefixes already
+    /// covered by the magic subnet or by a broader kept prefix are dropped, and anything broader than
+    /// /8 or touching loopback/multicast is refused (it would swallow the edge connection itself).
+    /// </summary>
+    public List<string> TunnelCidrs(ISet<string> channels, ILog? log = null)
+    {
+        var all = new List<(uint Addr, int Prefix)>();
+        foreach (var r in Rules)
+        {
+            if (r.Action != "Tunnel" || r.IpRanges.Count == 0 || !channels.Contains(r.ChannelId)) continue;
+            foreach (var (s, e) in r.IpRanges)
+                foreach (var c in RangeToCidrs(s, e))
+                {
+                    if (c.Prefix < 8 || Overlaps(c, (0x7F000000, 8)) || Overlaps(c, (0xE0000000, 3)))
+                    {
+                        log?.Warn($"rule {r.Id[..8]}: not routing {Packet.Ntoa(c.Addr)}/{c.Prefix} (too broad or reserved)");
+                        continue;
+                    }
+                    all.Add(c);
+                }
+        }
+        var kept = new List<(uint Addr, int Prefix)> { (MagicNet.NetworkAddress, MagicNet.PrefixLen) };
+        foreach (var c in all.Distinct().OrderBy(c => c.Prefix))
+            if (!kept.Any(k => k.Prefix <= c.Prefix && Overlaps(k, c))) kept.Add(c);
+        return kept.Skip(1).Select(c => $"{Packet.Ntoa(c.Addr)}/{c.Prefix}").ToList();
+    }
+
+    /// <summary>Minimal CIDR cover of an inclusive host-order IPv4 range.</summary>
+    public static IEnumerable<(uint Addr, int Prefix)> RangeToCidrs(uint start, uint end)
+    {
+        ulong s = start, e = end;
+        while (s <= e)
+        {
+            int prefix = 32;
+            while (prefix > 0)
+            {
+                ulong size = 1UL << (33 - prefix);   // block size one prefix shorter
+                if ((s & (size - 1)) != 0 || s + size - 1 > e) break;
+                prefix--;
+            }
+            yield return ((uint)s, prefix);
+            s += 1UL << (32 - prefix);
+        }
+    }
+
+    private static bool Overlaps((uint Addr, int Prefix) a, (uint Addr, int Prefix) b)
+    {
+        int p = Math.Min(a.Prefix, b.Prefix);
+        uint mask = p == 0 ? 0 : uint.MaxValue << (32 - p);
+        return (a.Addr & mask) == (b.Addr & mask);
+    }
 }
 
 /// <summary>A simple IPv4 network expressed as host-order base + mask (as APS delivers it).</summary>

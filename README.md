@@ -217,8 +217,13 @@ Audit artifacts (not committed) live under `~/security-audit-skill/GSA4Linux/run
   for Linux, scoped to a Linux group).
 * While enabled, system DNS is pointed at the local stub (127.0.0.153). The previous
   `/etc/resolv.conf` is saved to `/run/gsa4linux/resolv.conf.pre` and restored on disable/stop.
-* The TUN carries only the policy's acquisition subnet (6.6.0.0/16 by default); other traffic is
-  untouched.
+* The TUN carries the policy's acquisition subnet (6.6.0.0/16 by default) plus the **IP-literal
+  segments of the Private channel** (apps published by IP/CIDR, e.g. SSH to `10.0.0.5:22`), which
+  are routed `dev gsa0` and reconciled on every policy change. Such prefixes are routed whole, so a
+  TCP port in them that no rule tunnels is refused with a RST rather than going direct — which also
+  applies when you are physically on the corporate network (until ILA covers IP segments). M365
+  IP-literal rules are **not** routed (they overlap Bypass rules and the Entra login ranges the
+  tunnel authenticates through); other traffic is untouched.
 
 ## License
 

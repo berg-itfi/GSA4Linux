@@ -23,7 +23,8 @@ public sealed class Gsa4Daemon : IDnsHost
     private CancellationTokenSource _lifetime = new();
     private CancellationTokenSource? _session;   // per enabled-session
     private volatile bool _enabled = true;
-    private string? _routeCidr;
+    private readonly HashSet<string> _routes = new();   // CIDRs currently routed into the TUN
+    private readonly object _routesLock = new();
     private int _policyBackoff = 3;   // seconds; grows on repeated policy-fetch failure, resets on success
 
     public bool Enabled => _enabled;
@@ -128,9 +129,7 @@ public sealed class Gsa4Daemon : IDnsHost
         NetCfg.SetSystemDns(DnsStub.ListenAddr.ToString());
         if (Policy != null)
         {
-            _routeCidr = Policy.MagicNet.Cidr;
-            NetCfg.AddRoute(_routeCidr);
-            _log.Info($"route {_routeCidr} via {NetCfg.TunName}");
+            ReconcileRoutes();
             ReconcileChannels();
         }
         _log.Info("enabled");
@@ -148,7 +147,7 @@ public sealed class Gsa4Daemon : IDnsHost
         }
         foreach (var f in _flows.Values) await f.CloseAsync();
         _flows.Clear();
-        if (_routeCidr != null) { NetCfg.DelRoute(_routeCidr); _routeCidr = null; }
+        ReconcileRoutes();   // _enabled is false: removes every route we added
         NetCfg.RestoreSystemDns();
         _log.Info("disabled");
     }
@@ -178,7 +177,7 @@ public sealed class Gsa4Daemon : IDnsHost
                     Policy = pol;
                     if (_enabled)
                     {
-                        if (_routeCidr == null) { _routeCidr = pol.MagicNet.Cidr; NetCfg.AddRoute(_routeCidr); _log.Info($"route {_routeCidr} via {NetCfg.TunName}"); }
+                        ReconcileRoutes();
                         ReconcileChannels();
                     }
                 }
@@ -224,6 +223,45 @@ public sealed class Gsa4Daemon : IDnsHost
             }
             catch (Exception e) { _log.Debug($"ILA probe: {e.Message}"); }
             await Task.Delay(interval, ct);
+        }
+    }
+
+    /// <summary>
+    /// Bring the kernel routes into the TUN in line with policy: the magic (DNS-acquired) subnet plus
+    /// the IP-literal Tunnel segments of the Private channel. Without the latter, an app published by
+    /// IP (e.g. SSH to 10.0.0.5:22) is matched by policy but the kernel never hands its packets to us.
+    /// M365 IP rules are deliberately not routed: they overlap Bypass rules on the same prefixes and
+    /// cover the Entra login ranges the tunnel itself authenticates through. With _enabled false this
+    /// removes everything.
+    /// </summary>
+    private void ReconcileRoutes()
+    {
+        var want = new HashSet<string>();
+        var pol = Policy;
+        if (_enabled && pol != null)
+        {
+            want.Add(pol.MagicNet.Cidr);
+            if (_channelsWanted.Contains("private"))
+            {
+                var ids = pol.Channels.Values
+                    .Where(c => c.Name.Equals("Private", StringComparison.OrdinalIgnoreCase))
+                    .Select(c => c.Id).ToHashSet();
+                foreach (var c in pol.TunnelCidrs(ids, _log)) want.Add(c);
+            }
+        }
+        lock (_routesLock)
+        {
+            foreach (var r in _routes.Where(r => !want.Contains(r)).ToList())
+            {
+                NetCfg.DelRoute(r);
+                _routes.Remove(r);
+                _log.Info($"route {r} removed");
+            }
+            foreach (var r in want.Where(r => !_routes.Contains(r)).ToList())
+            {
+                try { NetCfg.AddRoute(r); _routes.Add(r); _log.Info($"route {r} via {NetCfg.TunName}"); }
+                catch (Exception e) { _log.Warn($"route {r}: {e.Message}"); }
+            }
         }
     }
 
@@ -304,7 +342,20 @@ public sealed class Gsa4Daemon : IDnsHost
             byId = _controls.Values.Where(c => c.Ready).ToDictionary(c => c.Chan.Id, c => c);
         var rules = Policy.EvaluateAll(pkt.Proto, pkt.Dst, pkt.DPort,
                                        host.Length == 0 ? null : host, byId.Keys.ToHashSet());
-        if (rules.Count == 0) return;
+        if (rules.Count == 0)
+        {
+            // No live rule. If a rule exists on a channel that is merely not up yet, stay silent so
+            // the app's SYN retry lands once it is. If nothing in policy tunnels this port at all
+            // (e.g. 10.0.0.5:3389 inside a routed IP segment that only publishes :22), refuse it
+            // with a RST instead of black-holing it until the app times out.
+            if (pkt.Proto == Packet.TCP &&
+                Policy.EvaluateAll(pkt.Proto, pkt.Dst, pkt.DPort, host.Length == 0 ? null : host, null).Count == 0)
+            {
+                _log.Debug($"no rule for tcp {Packet.Ntoa(pkt.Dst)}:{pkt.DPort} ({(host.Length == 0 ? "-" : host)}); RST");
+                WriteTun(pkt.BuildTcpReset());
+            }
+            return;
+        }
 
         IFlow flow;
         if (rules[0].Action == "Bypass")
