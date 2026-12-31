@@ -134,6 +134,7 @@ or pause/resume, so `nc -U` works as the owner and is refused for anyone else.
 | `GSA4LINUX_UID` | daemon unit | unset → insecure fallback | session user allowed to drive the token/control sockets (sockets are `0600` + chowned to it) |
 | `GSA4LINUX_CHANNELS` | daemon unit | `Private` (shipped unit sets `Private,M365`) | which policy channels to bring up (`Private`, `M365`, or both, comma-separated) |
 | `GSA4LINUX_DEBUG` | daemon unit | off | verbose logging (also toggleable live via the tray / control socket) |
+| `GSA4LINUX_TERMINAL` | agent unit | auto-detect | terminal command used for the forced sign-in fallback, e.g. `kitty` or `gnome-terminal --wait --` (default tries `xdg-terminal-exec`, then common terminals) |
 
 ## Intelligent Local Access (ILA)
 
@@ -215,6 +216,15 @@ Audit artifacts (not committed) live under `~/security-audit-skill/GSA4Linux/run
   but does not make it Intune-compliant, and Debian isn't an Intune-supported Linux), the flow
   fails fast and that resource needs a Conditional Access change on the Entra side (e.g. accept MFA
   for Linux, scoped to a Linux group).
+* **Sign-in frequency policies trigger a full sign-in.** The Hello PIN only unseals the cached PRT,
+  so it cannot satisfy a policy that demands a recent sign-in (e.g. sign-in frequency "every time",
+  **AADSTS70043**). When the PIN prompt does not produce a token, the agent runs a forced
+  himmelblau re-authentication (password + MFA, the same as `aad-tool auth-test --force-reauth`)
+  and then retries. The prompts are shown as desktop dialogs when `zenity` is installed; without
+  it, or for steps the dialogs cannot do (security key, PIN setup, password change), the agent
+  opens a terminal running `aad-tool` instead. zenity is optional and not a package dependency.
+  The flow that triggered the sign-in still fails fast; the next attempt succeeds. For the rest of
+  the session the agent skips the PIN prompt for that resource and goes straight to the sign-in.
 * While enabled, system DNS is pointed at the local stub (127.0.0.153). The previous
   `/etc/resolv.conf` is saved to `/run/gsa4linux/resolv.conf.pre` and restored on disable/stop.
 * The TUN carries only the policy's acquisition subnet (6.6.0.0/16 by default); other traffic is
