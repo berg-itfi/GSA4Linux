@@ -1,6 +1,7 @@
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using Gsa4Linux.Agent;
 using Gsa4Linux.Core;
 
 // gsa4linux-agent: runs in the user session, serves Entra tokens from himmelblau's broker to the
@@ -34,8 +35,26 @@ while (true)
                     var ctx = new TokenContext(req.ClientId, req.Scope, req.RedirectUri);
                     if (req.Interactive)
                     {
-                        log.Info($"interactive auth for {req.Scope} (MFA/CA step-up) — launching broker UI");
-                        resp.Token = Broker.AcquireAccessTokenInteractive(ctx, req.Claims);
+                        // The broker's interactive path is the Hello PIN. That covers an MFA step-up
+                        // but not a sign-in-frequency policy, which needs a full online sign-in.
+                        string? token = null;
+                        if (!Reauth.PinKnownInsufficient(req.Scope))
+                        {
+                            log.Info($"interactive auth for {req.Scope} (MFA/CA step-up) — launching broker UI");
+                            try { token = Broker.AcquireAccessTokenInteractive(ctx, req.Claims); }
+                            catch (BrokerException e)
+                            {
+                                log.Info($"broker UI did not satisfy {req.Scope} ({e.Message}); forcing a full re-authentication");
+                                Reauth.MarkPinInsufficient(req.Scope);
+                            }
+                        }
+                        if (token == null)
+                        {
+                            if (!await Reauth.ForceAsync(log))
+                                throw new InvalidOperationException("forced re-authentication did not complete");
+                            token = Broker.AcquireAccessToken(ctx, req.Claims);
+                        }
+                        resp.Token = token;
                         log.Info($"interactive token issued for {req.Scope}");
                     }
                     else
